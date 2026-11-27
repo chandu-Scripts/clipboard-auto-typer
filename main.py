@@ -28,6 +28,7 @@ import win32con
 import win32gui
 import win32process
 from PIL import Image, ImageDraw
+import single_instance
 import speech_config
 from remote_mic import RemoteMicControls
 
@@ -120,6 +121,8 @@ APP_SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ap
 # main()'s sys.excepthook/threading.excepthook wiring and
 # App.report_callback_exception.
 CRASH_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crash.log")
+INSTANCE_NAME = "ClipboardAutoTyper"
+INSTANCE_PID_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance.pid")
 
 # "Connected"/"Reachable" used to mean only "this laptop can reach ntfy.sh
 # at all", which stayed true even with no laptop on the other end - not a
@@ -323,7 +326,7 @@ def tokenize(text):
     return [(not m.group()[0].isspace(), m.group()) for m in TOKEN_PATTERN.finditer(text)]
 
 
-def get_word_document(file_path, timeout=10.0):
+def get_word_document(file_path, timeout=10.0, should_stop=None):
     """Connects to a running Word instance (launching one if none exists)
     and returns the Document object for file_path - opening it if the
     file exists, creating and saving it otherwise. Returns None if this
@@ -356,7 +359,9 @@ def get_word_document(file_path, timeout=10.0):
             doc.SaveAs2(file_path)
             return doc
         except Exception:
-            if time.time() >= deadline:
+            # should_stop lets a job that was already replaced by a newer one
+            # give up now instead of retrying for the whole timeout.
+            if (should_stop is not None and should_stop()) or time.time() >= deadline:
                 return None
             time.sleep(0.3)
 
@@ -873,7 +878,15 @@ class AutoTyper:
     def __init__(self):
         self.running_event = threading.Event()  # set = not paused
         self.running_event.set()
+        # The CURRENT job's stop signal. Every start() makes a fresh one and
+        # hands it to its own thread, so a job that is slow to notice its
+        # stop (a Word COM call that hangs for a few seconds) keeps its own
+        # already-set signal instead of having it cleared by the next job.
         self.stop_flag = threading.Event()
+        # Held around each write, together with a stop check, so a stopped
+        # job that is still inside a slow Word call can never write after
+        # (or between) the next job's text.
+        self._write_lock = threading.Lock()
         self.thread = None
 
     def start(
@@ -882,17 +895,24 @@ class AutoTyper:
     ):
         """file_path=None means no Word output (web-board only); board=None
         means no board output. At least one of the two should be given."""
-        self.stop_flag.clear()
+        stop = threading.Event()
+        self.stop_flag = stop
         self.running_event.set()
         self.thread = threading.Thread(
             target=self._run,
             args=(
                 tokens, wpm, on_status, on_progress, on_done, file_path, font_name, font_size, needs_separator,
-                board, board_needs_separator,
+                board, board_needs_separator, stop,
             ),
             daemon=True,
         )
         self.thread.start()
+
+    def _set_board_status(self, stop, board, *status):
+        """Board status only from the job that is still current - a stopped
+        job finishing late must not overwrite the new job's status."""
+        if board is not None and self.stop_flag is stop:
+            board.set_status(*status)
 
     def pause(self):
         self.running_event.clear()
@@ -914,7 +934,7 @@ class AutoTyper:
 
     def _run(
         self, tokens, wpm, on_status, on_progress, on_done, file_path, font_name, font_size, needs_separator,
-        board=None, board_needs_separator=False,
+        board=None, board_needs_separator=False, stop=None,
     ):
         # COM objects have thread affinity (the STA apartment model) -
         # every thread that touches Word must initialize COM itself, the
@@ -925,17 +945,16 @@ class AutoTyper:
             completed = bool(
                 self._run_inner(
                     tokens, wpm, on_status, on_progress, on_done, file_path, font_name, font_size, needs_separator,
-                    board, board_needs_separator,
+                    board, board_needs_separator, stop,
                 )
             )
         finally:
-            if board is not None:
-                board.set_status("done" if completed else "stopped")
+            self._set_board_status(stop, board, "done" if completed else "stopped")
             pythoncom.CoUninitialize()
 
     def _run_inner(
         self, tokens, wpm, on_status, on_progress, on_done, file_path, font_name, font_size, needs_separator,
-        board=None, board_needs_separator=False,
+        board=None, board_needs_separator=False, stop=None,
     ):
         seconds_per_word = 60.0 / wpm
         # Enough words per call to roughly keep pace with the requested
@@ -949,9 +968,10 @@ class AutoTyper:
         doc = None
         target_hwnd = None
         if use_word:
-            doc = get_word_document(file_path)
+            doc = get_word_document(file_path, should_stop=stop.is_set)
             if doc is None:
-                on_status("Could not open the Word document.")
+                if not stop.is_set():
+                    on_status("Could not open the Word document.")
                 return
             apply_word_font(doc, font_name, font_size)
             try:
@@ -961,16 +981,22 @@ class AutoTyper:
                 return
 
             if needs_separator:
-                try:
-                    doc.Content.InsertAfter(ENTRY_SEPARATOR)
-                except Exception as exc:
-                    on_status(f"Could not write to Word: {exc}")
-                    return
+                with self._write_lock:
+                    if stop.is_set():
+                        return
+                    try:
+                        doc.Content.InsertAfter(ENTRY_SEPARATOR)
+                    except Exception as exc:
+                        on_status(f"Could not write to Word: {exc}")
+                        return
 
         if board is not None:
-            if board_needs_separator:
-                board.append(ENTRY_SEPARATOR)
-            board.set_status("typing", 0, total_words)
+            with self._write_lock:
+                if stop.is_set():
+                    return
+                if board_needs_separator:
+                    board.append(ENTRY_SEPARATOR)
+            self._set_board_status(stop, board, "typing", 0, total_words)
 
         # Unlike the old Notepad version, which had to re-send the WHOLE
         # document on every flush (SetValue() replaces content rather
@@ -983,25 +1009,28 @@ class AutoTyper:
 
         def flush():
             text = "".join(pending_chunks)
-            if use_word:
-                if not win32gui.IsWindow(target_hwnd):
-                    on_status("Word window closed - stopped.")
-                    return False
-                try:
-                    doc.Content.InsertAfter(text)
-                    scroll_word_to_end(doc)
-                except Exception as exc:
-                    on_status(f"Could not write to Word: {exc}")
-                    return False
-            if board is not None:
-                board.append(text)
-                board.set_status("typing", done_words, total_words)
+            with self._write_lock:
+                if stop.is_set():
+                    return False  # stopped (e.g. replaced by a new job): write nothing more
+                if use_word:
+                    if not win32gui.IsWindow(target_hwnd):
+                        on_status("Word window closed - stopped.")
+                        return False
+                    try:
+                        doc.Content.InsertAfter(text)
+                        scroll_word_to_end(doc)
+                    except Exception as exc:
+                        on_status(f"Could not write to Word: {exc}")
+                        return False
+                if board is not None:
+                    board.append(text)
+            self._set_board_status(stop, board, "typing", done_words, total_words)
             pending_chunks.clear()
             on_progress(done_words, total_words)
             return True
 
         for is_word, chunk in tokens:
-            if not self._wait_until_ready(target_hwnd, on_status, board):
+            if not self._wait_until_ready(target_hwnd, on_status, board, stop):
                 return  # stopped, or window closed - status already set
 
             pending_chunks.append(chunk)
@@ -1025,18 +1054,20 @@ class AutoTyper:
                 # iteration's _wait_until_ready check (which reports
                 # "Stopped") fires almost immediately instead of up to one
                 # whole batch-interval late.
-                self.stop_flag.wait(max(0, target_duration - (time.time() - call_start)))
+                stop.wait(max(0, target_duration - (time.time() - call_start)))
 
         if pending_chunks:
             if not flush():  # final flush for any remaining tail (last partial batch, trailing whitespace)
                 return
         elif use_word:
             scroll_word_to_end(doc)  # nothing left to flush, but make sure the view is fully caught up
+        if stop.is_set():
+            return
         on_status("Done")
         on_done()
         return True
 
-    def _wait_until_ready(self, target_hwnd, on_status, board=None):
+    def _wait_until_ready(self, target_hwnd, on_status, board=None, stop=None):
         """Blocks until not manually paused AND Word has OS focus, so
         switching away pauses generation immediately (nothing more gets
         written) and switching back resumes it exactly where it left off -
@@ -1055,12 +1086,16 @@ class AutoTyper:
         focused - otherwise watching the board in a browser would leave
         Word unfocused and pause the very output being watched."""
         announced = False
+        stop = stop or self.stop_flag
         while True:
-            if board is not None and not self.running_event.is_set():
-                board.set_status("paused")  # manual pause - the board page mirrors it
+            if not self.running_event.is_set():
+                self._set_board_status(stop, board, "paused")  # manual pause - the board page mirrors it
             self.running_event.wait()
-            if self.stop_flag.is_set():
-                on_status("Stopped")
+            if stop.is_set():
+                # Only the current job reports "Stopped": a job that was
+                # replaced by a new one must not overwrite its status line.
+                if self.stop_flag is stop:
+                    on_status("Stopped")
                 return False
             if target_hwnd is None:
                 return True
@@ -1078,8 +1113,7 @@ class AutoTyper:
                 return True
             if not announced:
                 on_status("Paused - switch back to Word to resume typing.")
-                if board is not None:
-                    board.set_status("paused")
+                self._set_board_status(stop, board, "paused")
                 announced = True
             time.sleep(0.15)
 
@@ -1307,6 +1341,7 @@ class App:
         self.board_server = None
         self.board_stop_thread = None
         self.board_lock = threading.Lock()
+        self.job_lock = threading.Lock()  # see handle_new_clipboard_text
 
         self.clipboard_watch_enabled = False
         self.last_clipboard_text = ""
@@ -1906,6 +1941,16 @@ class App:
             self.last_clipboard_text = current
 
     def handle_new_clipboard_text(self, text):
+        """Starts typing `text`, replacing whatever is typing. The clipboard
+        watcher, LAN request threads and the relay thread can all arrive here
+        at once; one lock from "stop the old job" to "start the new one"
+        means they take turns (the latest wins) instead of each stopping the
+        other's half-started job and ending up with two typing at the same
+        time. See _handle_new_clipboard_text_locked for the details."""
+        with self.job_lock:
+            return self._handle_new_clipboard_text_locked(text)
+
+    def _handle_new_clipboard_text_locked(self, text):
         """Attempts to start typing `text` into the target Word document, at
         the speed slider's current setting - remote-triggered jobs use this
         same speed, not a separate fixed pace. Appends after whatever's
@@ -2513,6 +2558,18 @@ def main():
     sys.excepthook = log_main_thread_exception
     threading.excepthook = log_background_thread_exception
 
+    # One copy at a time: starting a second one replaces the running copy
+    # (asks it to exit, force-kills it if it is frozen), so there are never
+    # two tray icons, two clipboard watchers or two servers fighting over
+    # the same ports and hotkeys.
+    instance = single_instance.SingleInstance(INSTANCE_NAME, INSTANCE_PID_PATH)
+    if not instance.acquire():
+        log_exception(
+            "startup", RuntimeError,
+            RuntimeError("Another copy is running and could not be closed - exiting this one."), None,
+        )
+        return
+
     root = tk.Tk()
     # Tkinter already intercepts exceptions raised inside widget callbacks
     # (button commands, etc.) - by default it just prints them to stderr,
@@ -2520,9 +2577,14 @@ def main():
     root.report_callback_exception = lambda exc_type, exc_value, exc_tb: log_exception(
         "tkinter callback", exc_type, exc_value, exc_tb
     )
-    App(root)
+    app = App(root)
+    instance.watch_for_replacement(lambda: root.after(0, app.exit_app))
     start_tk_watchdog(root)
     root.mainloop()
+    instance.release()
+    # Leave completely: a request thread still serving a client must not
+    # keep this process (and its tray-less window) alive after Exit.
+    os._exit(0)
 
 
 if __name__ == "__main__":

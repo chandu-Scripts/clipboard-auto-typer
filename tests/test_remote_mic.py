@@ -106,19 +106,50 @@ def test_sender_uses_selected_transport_and_one_ordered_queue(transport):
         assert payload["secret"] == "test-secret"
 
 
-def test_sender_hotkeys_are_removed_in_receiver_mode(monkeypatch):
+def test_mic_hotkeys_per_mode_and_removed_on_exit(monkeypatch):
     add = Mock(side_effect=lambda *args, **kwargs: Mock())
     monkeypatch.setattr(main.keyboard, "add_hotkey", add)
-    app = SimpleNamespace(mic_hotkeys=[], root=Mock(), send_mic_hotkey=Mock())
+    root = Mock()
+    app = SimpleNamespace(mic_hotkeys=[], root=root, send_mic_hotkey=Mock(), local_mic_hotkey=Mock())
     main.App.configure_mic_hotkeys(app, "send")
     assert [call.args[0] for call in add.call_args_list] == ["ctrl+alt+o", "ctrl+alt+m"]
     for call in add.call_args_list:
         assert call.kwargs["suppress"] and call.kwargs["trigger_on_release"]
-    removers = list(app.mic_hotkeys)
+    add.call_args_list[0].args[1]()
+    assert root.after.call_args.args == (0, app.send_mic_hotkey, "free")
+    send_removers = list(app.mic_hotkeys)
+
+    # Types mode: global shortcuts for this laptop's own board, not swallowed.
+    add.reset_mock()
     main.App.configure_mic_hotkeys(app, "type")
-    assert not app.mic_hotkeys
-    for remove in removers:
+    for remove in send_removers:
         remove.assert_called_once()
+    assert [call.args[0] for call in add.call_args_list] == ["ctrl+alt+o", "ctrl+alt+m"]
+    for call in add.call_args_list:
+        assert not call.kwargs["suppress"] and call.kwargs["trigger_on_release"]
+    add.call_args_list[1].args[1]()
+    assert root.after.call_args.args == (0, app.local_mic_hotkey, "paid")
+
+    type_removers = list(app.mic_hotkeys)
+    main.App.configure_mic_hotkeys(app, None)
+    assert not app.mic_hotkeys
+    for remove in type_removers:
+        remove.assert_called_once()
+
+
+def test_local_mic_hotkey_reaches_enabled_board_tab():
+    app = SimpleNamespace(board=SimpleNamespace(remote_mic=RemoteMicControls()), on_status=Mock())
+    main.App.local_mic_hotkey(app, "free")  # no tab has remote control on yet
+    assert "enable remote mic control" in app.on_status.call_args.args[0]
+    events = queue.Queue()
+    app.board.remote_mic.connect("tab", events)
+    app.board.remote_mic.configure("tab", True)
+    main.App.local_mic_hotkey(app, "paid")
+    main.App.local_mic_hotkey(app, "paid")
+    sent = [events.get_nowait() for _ in range(2)]
+    assert [event for event, _ in sent] == ["mic-command", "mic-command"]
+    assert [data["engine"] for _, data in sent] == ["paid", "paid"]
+    assert sent[0][1]["id"] != sent[1][1]["id"]  # two presses = two toggles
 
 
 def test_remote_control_setup_requires_local_origin_and_connected_tab(board_server):

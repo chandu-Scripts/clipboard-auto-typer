@@ -11,6 +11,7 @@ import pytest
 import requests
 from playwright.sync_api import sync_playwright, expect
 
+import main
 import speech_config
 from test_speech import board_server, credentials  # shared isolated fixtures
 from test_remote_mic import lan_mic_receiver
@@ -471,7 +472,13 @@ def test_sender_controls_only_enabled_receiver_tab(page, lan_mic_receiver, monke
     expect(other.locator("#mic-note")).to_have_text("Microphones off")
     assert other.evaluate("recognizers.length") == 0
 
+    # With remote control on, the board leaves Ctrl+Alt+O to the app's global
+    # hotkey (which reaches it as a mic-command), so it never toggles twice.
     page.keyboard.press("Control+Alt+o")
+    page.wait_for_timeout(300)
+    expect(page.locator("#mic-paid")).to_have_attribute("aria-pressed", "true")
+    app, _ = lan_mic_receiver
+    main.App.local_mic_hotkey(app, "free")
     expect(page.locator("#mic-note")).to_have_text("Listening · Free")
     remote("free")
     expect(page.locator("#mic-note")).to_have_text("Microphones off")

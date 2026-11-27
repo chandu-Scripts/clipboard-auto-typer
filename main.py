@@ -260,6 +260,62 @@ def log_still_alive():
         pass
 
 
+TK_STALL_SECONDS = 30.0     # Tk main thread silent this long => dump every thread's stack
+WATCHDOG_POLL_SECONDS = 5.0
+
+
+def _format_all_thread_stacks():
+    names = {t.ident: t.name for t in threading.enumerate()}
+    parts = []
+    for ident, frame in sys._current_frames().items():
+        parts.append(f"--- thread '{names.get(ident, '?')}' (id {ident}) ---\n")
+        parts.extend(traceback.format_stack(frame))
+    return "".join(parts)
+
+
+def start_tk_watchdog(root):
+    """Diagnostic only: proves where the app is stuck when it silently stops
+    sending/receiving. The Tk main thread ticks every second; a separate
+    thread that never touches Tk writes every thread's stack to crash.log if
+    the ticks stop for TK_STALL_SECONDS. A long gap in the watchdog's own
+    sleep means the laptop was asleep / in Modern Standby, which is not a
+    stall, so the timer is reset instead of reported."""
+    state = {"tick": time.monotonic()}
+
+    def tick():
+        state["tick"] = time.monotonic()
+        root.after(1000, tick)
+
+    def watch():
+        reported_at = None
+        last_loop = time.monotonic()
+        while True:
+            time.sleep(WATCHDOG_POLL_SECONDS)
+            now = time.monotonic()
+            if now - last_loop > WATCHDOG_POLL_SECONDS * 3:
+                state["tick"] = now  # system was suspended, not a hang
+                reported_at = None
+            last_loop = now
+            silent = now - state["tick"]
+            try:
+                if silent >= TK_STALL_SECONDS and reported_at is None:
+                    reported_at = state["tick"]
+                    with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+                        f.write(
+                            f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: Tk main thread unresponsive "
+                            f"for {silent:.0f}s - stacks of all threads:\n{_format_all_thread_stacks()}\n"
+                        )
+                elif reported_at is not None and state["tick"] != reported_at:
+                    with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+                        f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: Tk main thread responsive again\n")
+                    reported_at = None
+            except Exception:
+                pass  # diagnostics must never take the app down
+
+    root.after(0, tick)
+    threading.Thread(target=watch, name="tk_watchdog", daemon=True).start()
+
+
 def tokenize(text):
     """Splits text into (is_word, chunk) pairs, alternating between runs of
     non-whitespace and runs of whitespace (spaces, tabs, blank lines). Typing
@@ -1063,6 +1119,13 @@ def force_foreground(hwnd):
             win32process.AttachThreadInput(current_thread, fg_thread, False)
 
 
+def foreground_is_answer_board():
+    try:
+        return BOARD_WINDOW_TITLE in win32gui.GetWindowText(win32gui.GetForegroundWindow())
+    except Exception:
+        return False
+
+
 class ClipboardSettler:
     """Tells a polling loop when a new clipboard value is final: only once
     it has stayed the same for CLIPBOARD_SETTLE_SECONDS. Every change
@@ -1247,6 +1310,7 @@ class App:
 
         self.clipboard_watch_enabled = False
         self.last_clipboard_text = ""
+        self.clipboard_copy_from_board = False
         self.word_hwnd = None
 
         self.remote_config = load_remote_config()
@@ -1340,7 +1404,7 @@ class App:
         self.root.focus_force()
 
     def exit_app(self, icon=None, item=None):
-        self.configure_mic_hotkeys("type")
+        self.configure_mic_hotkeys(None)
         self.stop_remote_watch()  # closes the LAN server socket cleanly, if one was open
         if self.tray_icon is not None:
             self.tray_icon.stop()
@@ -1394,6 +1458,8 @@ class App:
         self.on_mode_change()
         self.on_connection_type_change()
 
+        if self.mode_var.get() == "type" and settings.get("clipboard_watch_enabled"):
+            self.toggle_watch()
         if self.remote_config is None:
             return
         if self.mode_var.get() == "type" and settings.get("remote_watch_enabled"):
@@ -1420,6 +1486,7 @@ class App:
                     "font_name": self.font_name_var.get(),
                     "font_size": self.font_size_var.get(),
                     "output": self.output_var.get(),
+                    "clipboard_watch_enabled": self.clipboard_watch_enabled,
                     "remote_watch_enabled": self.remote_watch_enabled,
                     "send_clipboard_remote_enabled": self.send_clipboard_remote_enabled,
                 }
@@ -1497,12 +1564,30 @@ class App:
         for remove in self.mic_hotkeys:
             remove()
         self.mic_hotkeys = []
-        if mode == "send":
-            for keys, engine in (("ctrl+alt+o", "free"), ("ctrl+alt+m", "paid")):
-                remove = keyboard.add_hotkey(keys,
-                    lambda engine=engine: self.root.after(0, self.send_mic_hotkey, engine),
-                    suppress=True, trigger_on_release=True)
-                self.mic_hotkeys.append(remove)
+        if mode not in ("send", "type"):
+            return  # e.g. None on exit: just remove them
+        # Sends mode forwards the shortcut to the other laptop and swallows it.
+        # Types mode toggles this laptop's own Answer Board from any app, and
+        # lets the key through so the board tab's own shortcut still works
+        # while remote mic control is off (the board ignores its own key
+        # while that control is on, so it never toggles twice).
+        handler = self.send_mic_hotkey if mode == "send" else self.local_mic_hotkey
+        for keys, engine in (("ctrl+alt+o", "free"), ("ctrl+alt+m", "paid")):
+            remove = keyboard.add_hotkey(keys,
+                lambda engine=engine: self.root.after(0, handler, engine),
+                suppress=mode == "send", trigger_on_release=True)
+            self.mic_hotkeys.append(remove)
+
+    def local_mic_hotkey(self, engine):
+        """Types-mode Ctrl+Alt+O/M: the same command the sending laptop
+        would send, handed straight to this laptop's Answer Board."""
+        payload = {"engine": engine, "id": str(uuid.uuid4()), "sent_at": time.time()}
+        try:
+            self.board.remote_mic.submit(payload)
+        except ValueError:
+            self.on_status("For Ctrl+Alt+O/M from any app: open Answer Board Settings and enable remote mic control.")
+            return
+        self.on_status(f"Toggled {engine} mic on the Answer Board.")
 
     def send_mic_hotkey(self, engine):
         if self.mode_var.get() != "send":
@@ -1786,39 +1871,39 @@ class App:
             if not self.clipboard_watch_enabled:
                 continue
             try:
-                current = self.safe_paste()
-                if not current or current == self.last_clipboard_text:
-                    settler.reset()
-                    continue
-                if not settler.ready(current):
-                    continue  # still changing (e.g. a selection being dragged)
-                if self.typer.is_running():
-                    # A job is active (typing or paused waiting for focus).
-                    # Don't let a clipboard change - even an accidental one
-                    # from another app - abort it mid-way and wipe out what's
-                    # already been typed. Deliberately don't update
-                    # last_clipboard_text here: this same check re-runs every
-                    # poll, so once the current job finishes, whatever is on
-                    # the clipboard then (this text, or something newer) gets
-                    # picked up automatically.
-                    continue
-                # Only mark this text as "handled" if we actually managed to
-                # start typing it. Marking it handled unconditionally (as
-                # before) meant a transient failure - e.g. Word still
-                # starting up right after a fresh launch - would silently
-                # and PERMANENTLY blacklist that
-                # exact clipboard text: it would never be retried, even
-                # though the same copy would very likely succeed a second
-                # later. Re-copying identical text is indistinguishable from
-                # "nothing happening" to the user, so this was showing up as
-                # the app having just stopped working.
-                if self.handle_new_clipboard_text(current):
-                    self.last_clipboard_text = current
+                self._clipboard_watch_step(settler)
             except Exception as exc:
                 # Without this, any error here (a Win32 call failing, etc.)
                 # would silently kill this background thread forever - the
                 # UI would keep saying "Watching..." while doing nothing.
                 self.on_status(f"Clipboard watcher error: {exc}")
+
+    def _clipboard_watch_step(self, settler):
+        """One poll of clipboard_watch_loop. A settled new copy replaces
+        whatever is typing - same as a copy arriving from the sending laptop
+        (see remote_watch_loop) - instead of waiting for the current job,
+        which could wait forever while that job is paused or waiting for
+        Word to get focus. Copies made inside the Answer Board itself (its
+        Copy buttons, Ctrl+C on its text) are ignored, so the board's own
+        text is never typed back onto it."""
+        current = self.safe_paste()
+        if not current or current == self.last_clipboard_text:
+            settler.reset()
+            return
+        if current != settler.text:
+            # Decided when the copy happens, not after it settles - the user
+            # may have switched windows by then.
+            self.clipboard_copy_from_board = foreground_is_answer_board()
+        if not settler.ready(current):
+            return  # still changing (e.g. a selection being dragged)
+        if self.clipboard_copy_from_board:
+            self.last_clipboard_text = current
+            return
+        # Only mark this text as "handled" if we actually managed to start
+        # typing it, so a transient failure (e.g. Word still starting up)
+        # retries on the next poll instead of permanently ignoring this copy.
+        if self.handle_new_clipboard_text(current):
+            self.last_clipboard_text = current
 
     def handle_new_clipboard_text(self, text):
         """Attempts to start typing `text` into the target Word document, at
@@ -2436,6 +2521,7 @@ def main():
         "tkinter callback", exc_type, exc_value, exc_tb
     )
     App(root)
+    start_tk_watchdog(root)
     root.mainloop()
 
 

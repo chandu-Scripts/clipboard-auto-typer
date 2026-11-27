@@ -428,6 +428,10 @@
         key === "o" ? "free" : key === "m" ? "paid" : null;
       if (!kind) return;
       event.preventDefault();
+      // While remote mic control is on, the app's own global Ctrl+Alt+O/M
+      // (any app on this laptop) already delivers the toggle as a
+      // mic-command; acting here too would turn the mic straight back off.
+      if (remoteEnabled) return;
       // Holding a shortcut toggles only once; disabled buttons stay unavailable.
       if (!event.repeat) buttons[kind].click();
     });
@@ -497,7 +501,7 @@
         var result = await request("/speech/control", {client:options.micClient, enabled:!remoteEnabled});
         if (generation !== remoteGeneration) return;
         remoteEnabled = result.enabled;
-        remoteDisplay(remoteEnabled ? "Remote mic control is ready. Ctrl+Alt+O: Free; Ctrl+Alt+M: Paid on the sending laptop." : "Remote mic control is off.");
+        remoteDisplay(remoteEnabled ? "Remote mic control is ready. Ctrl+Alt+O: Free; Ctrl+Alt+M: Paid from any app on this laptop or the sending laptop." : "Remote mic control is off.");
       } catch (error) { remoteStatus.textContent = error.message; }
       finally { remoteButton.disabled = !local || !secure; }
     });

@@ -261,6 +261,37 @@ def log_still_alive():
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] still running\n")
     except OSError:
         pass
+    global _hook_problem_logged
+    problem = hotkey_hook_problem()
+    if problem and not _hook_problem_logged:
+        _hook_problem_logged = True
+        log_hotkey(f"HEALTH: keyboard {problem} has died - global hotkeys stay dead until the app is restarted")
+
+
+_hook_problem_logged = False
+
+
+def log_hotkey(message):
+    """One 'HOTKEY ...' line in crash.log. Global hotkeys fail silently (the
+    OS just stops delivering the key), so these lines are the only way to tell
+    afterwards whether a press reached the app at all."""
+    try:
+        with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] HOTKEY {message}\n")
+    except OSError:
+        pass
+
+
+def hotkey_hook_problem():
+    """Name of the keyboard-library thread that has died, or None. If either
+    its hook thread or its event-processing thread is gone, every global
+    hotkey (pause, mic) is silently dead."""
+    listener = getattr(keyboard, "_listener", None)
+    for name in ("listening_thread", "processing_thread"):
+        thread = getattr(listener, name, None)
+        if thread is not None and not thread.is_alive():
+            return name
+    return None
 
 
 TK_STALL_SECONDS = 30.0     # Tk main thread silent this long => dump every thread's stack
@@ -1706,6 +1737,7 @@ class App:
                 return  # another press followed straight away: part of a held run
         if is_repeat:
             return  # the last press of a held run
+        log_hotkey(f"{PAUSE_HOTKEY} received")  # proves the key reached the app
         self.root.after(0, self.handle_pause_hotkey)
 
     def handle_pause_hotkey(self):
@@ -1719,6 +1751,10 @@ class App:
         if mode == "type":
             if self.typer.is_running():
                 self.on_pause()
+            else:
+                # Used to do nothing at all, which looked exactly like a dead
+                # hotkey once a (fast) job had already finished.
+                self.status_label.config(text="Nothing is typing right now - nothing to pause.")
         elif mode == "send":
             if self.remote_config is None:
                 self.status_label.config(text="Remote trigger not configured - see remote_config.json.")
@@ -1831,6 +1867,7 @@ class App:
             self.typer.resume()
             self.paused = False
             self.pause_btn.config(text="Pause")
+            self.status_label.config(text="Resumed")
 
     def remote_set_paused(self, should_pause):
         """Applies a pause/resume command received from the sending

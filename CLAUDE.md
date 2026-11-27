@@ -60,6 +60,7 @@ Git-ignored runtime files next to `main.py`: `remote_config.json` (shared secret
 |---|---|---|
 | Ctrl+Alt+P | both | Types: pause/resume local job. Sends: pause/resume the receiver. Global, suppressed. |
 | Ctrl+Alt+O / Ctrl+Alt+M | Sends | Toggle receiver board's Free / Paid mic over LAN/relay (suppressed). |
+| Ctrl+Alt+X (`CLEAR_HOTKEY`) | both | Types: `clear_answer_board()` – empties this board and stops the typing job. Sends: queues a `kind:"clear"` command (same ordered queue as mic commands) to the receiver, which applies it via `receive_clear_command` (secret, 30 s freshness, id dedup). Always suppressed, so it never reaches Word. |
 | Ctrl+Alt+O / Ctrl+Alt+M | Types | Toggle this laptop's board mic from any app via `local_mic_hotkey` (not suppressed). Needs board Settings → "Enable remote mic control". While that is on, the board ignores its own copy of the shortcut so it never toggles twice. |
 
 ## Commands

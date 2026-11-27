@@ -2,6 +2,7 @@ import queue
 import json
 import threading
 import time
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -59,6 +60,11 @@ def lan_mic_receiver(board_server):
                           remote_config={"secret": "test-shared-secret"},
                           mode_var=SimpleNamespace(get=lambda: "type"), on_status=Mock())
     app.receive_mic_command = lambda payload: main.App.receive_mic_command(app, payload)
+    app.typer = SimpleNamespace(is_running=lambda: False, stop=Mock())
+    app.root = Mock()
+    app.seen_clear_ids, app.clear_lock = OrderedDict(), threading.Lock()
+    app.clear_answer_board = lambda: main.App.clear_answer_board(app)
+    app.receive_clear_command = lambda payload: main.App.receive_clear_command(app, payload)
     server = main.LANServer(("127.0.0.1", 0), main.LANRequestHandler)
     server.app_ref = app
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -111,12 +117,15 @@ def test_mic_hotkeys_per_mode_and_removed_on_exit(monkeypatch):
     monkeypatch.setattr(main.keyboard, "add_hotkey", add)
     root = Mock()
     app = SimpleNamespace(mic_hotkeys=[], root=root, send_mic_hotkey=Mock(), local_mic_hotkey=Mock())
+    app.send_clear_hotkey, app.local_clear_hotkey = Mock(), Mock()
     main.App.configure_mic_hotkeys(app, "send")
-    assert [call.args[0] for call in add.call_args_list] == ["ctrl+alt+o", "ctrl+alt+m"]
+    assert [call.args[0] for call in add.call_args_list] == ["ctrl+alt+o", "ctrl+alt+m", main.CLEAR_HOTKEY]
     for call in add.call_args_list:
         assert call.kwargs["suppress"] and call.kwargs["trigger_on_release"]
     add.call_args_list[0].args[1]()
     assert root.after.call_args.args == (0, app.send_mic_hotkey, "free")
+    add.call_args_list[2].args[1]()
+    assert root.after.call_args.args == (0, app.send_clear_hotkey)
     send_removers = list(app.mic_hotkeys)
 
     # Types mode: global shortcuts for this laptop's own board, not swallowed.
@@ -124,11 +133,15 @@ def test_mic_hotkeys_per_mode_and_removed_on_exit(monkeypatch):
     main.App.configure_mic_hotkeys(app, "type")
     for remove in send_removers:
         remove.assert_called_once()
-    assert [call.args[0] for call in add.call_args_list] == ["ctrl+alt+o", "ctrl+alt+m"]
-    for call in add.call_args_list:
+    assert [call.args[0] for call in add.call_args_list] == ["ctrl+alt+o", "ctrl+alt+m", main.CLEAR_HOTKEY]
+    mic_calls, clear_call = add.call_args_list[:2], add.call_args_list[2]
+    for call in mic_calls:
         assert not call.kwargs["suppress"] and call.kwargs["trigger_on_release"]
-    add.call_args_list[1].args[1]()
+    assert clear_call.kwargs["suppress"] and clear_call.kwargs["trigger_on_release"]  # never reaches Word
+    mic_calls[1].args[1]()
     assert root.after.call_args.args == (0, app.local_mic_hotkey, "paid")
+    clear_call.args[1]()
+    assert root.after.call_args.args == (0, app.local_clear_hotkey)
 
     type_removers = list(app.mic_hotkeys)
     main.App.configure_mic_hotkeys(app, None)
@@ -201,3 +214,141 @@ def test_relay_checks_secret_and_deduplicates_mic_commands(monkeypatch):
 
 # Reuse the isolated HTTP server without launching the desktop application.
 from test_speech import board_server
+
+
+# ---- Ctrl+Alt+X: clear the Answer Board (one laptop, and sender -> receiver) ----
+
+def clear_command(**overrides):
+    return {"kind": "clear", "id": "clear-1", "sent_at": time.time(), "secret": "test-shared-secret", **overrides}
+
+
+def single_laptop_app(running):
+    return SimpleNamespace(
+        board=main.BoardHub(), typer=SimpleNamespace(is_running=lambda: running, stop=Mock()),
+        root=Mock(), reset_button_states=Mock(), on_status=Mock())
+
+
+def test_clear_hotkey_on_one_laptop_empties_board_and_stops_a_running_job():
+    app = single_laptop_app(running=True)
+    app.board.append("half typed answer")
+    app.board.set_status("typing", 3, 10)
+    main.App.local_clear_hotkey(SimpleNamespace(clear_answer_board=lambda: main.App.clear_answer_board(app)))
+    assert not app.board.has_text()
+    assert app.board._status["state"] == "idle"
+    app.typer.stop.assert_called_once()
+    app.root.after.assert_called_once_with(0, app.reset_button_states)
+    app.on_status.assert_called_with("Answer Board cleared.")
+
+
+def test_clear_with_no_job_running_does_not_touch_the_typer():
+    app = single_laptop_app(running=False)
+    app.board.append("finished answer")
+    main.App.clear_answer_board(app)
+    assert not app.board.has_text()
+    app.typer.stop.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["lan", "internet"])
+def test_sender_queues_clear_on_the_same_ordered_queue_as_mic_commands(transport):
+    app = SimpleNamespace(
+        mode_var=SimpleNamespace(get=lambda: "send"),
+        connection_type_var=SimpleNamespace(get=lambda: transport),
+        lan_receiver_ip_var=SimpleNamespace(get=lambda: "192.168.1.15"),
+        remote_config={"secret": "test-secret", "topic": "test-topic", "lan_port": 8765},
+        send_clipboard_remote_enabled=True, mic_commands=queue.Queue(), on_status=Mock())
+    main.App.send_mic_hotkey(app, "free")
+    main.App.send_clear_hotkey(app)
+    (_, _, mic), (url, relay, clear) = app.mic_commands.get_nowait(), app.mic_commands.get_nowait()
+    assert mic["kind"] == "mic-toggle" and clear["kind"] == "clear"
+    assert url == ("http://192.168.1.15:8765/" if transport == "lan" else main.NTFY_BASE_URL + "/test-topic")
+    assert relay == (transport == "internet")
+    assert clear["secret"] == "test-secret" and clear["id"] and abs(clear["sent_at"] - time.time()) < 5
+
+
+def test_sender_clear_needs_the_send_toggle_and_a_lan_ip():
+    app = SimpleNamespace(
+        mode_var=SimpleNamespace(get=lambda: "send"), connection_type_var=SimpleNamespace(get=lambda: "lan"),
+        lan_receiver_ip_var=SimpleNamespace(get=lambda: ""), remote_config={"secret": "s", "topic": "t"},
+        send_clipboard_remote_enabled=False, mic_commands=queue.Queue(), on_status=Mock())
+    main.App.send_clear_hotkey(app)
+    assert "Enable 'Send Clipboard" in app.on_status.call_args.args[0] and app.mic_commands.empty()
+    app.send_clipboard_remote_enabled = True
+    main.App.send_clear_hotkey(app)
+    assert "LAN IP" in app.on_status.call_args.args[0] and app.mic_commands.empty()
+
+
+def test_lan_receiver_clears_board_once_and_reports_not_paused(lan_mic_receiver):
+    app, url = lan_mic_receiver
+    app.board.append("answer to wipe")
+    reply = requests.post(url, json=clear_command())
+    assert reply.status_code == 200 and reply.json() == {"paused": False, "clear": "done"}
+    assert not app.board.has_text()
+    app.board.append("a new answer")
+    assert requests.post(url, json=clear_command()).json()["clear"] == "duplicate"  # replayed message
+    assert app.board.has_text()  # ...must not wipe the new answer
+
+
+def test_lan_clear_rejects_wrong_secret_stale_and_disabled_receiver(lan_mic_receiver):
+    app, url = lan_mic_receiver
+    app.board.append("keep me")
+    assert requests.post(url, json=clear_command(secret="wrong")).status_code == 403
+    stale = requests.post(url, json=clear_command(id="old", sent_at=time.time() - 120))
+    assert stale.status_code == 409 and "expired" in stale.json()["error"]
+    app.remote_watch_enabled = False
+    disabled = requests.post(url, json=clear_command(id="c2"))
+    assert disabled.status_code == 409 and "remote trigger" in disabled.json()["error"]
+    assert app.board.has_text()
+
+
+def test_relay_applies_a_fresh_clear_once_and_ignores_wrong_secret_and_stale(monkeypatch):
+    class EndTest(BaseException):
+        pass
+
+    app = SimpleNamespace(
+        remote_watch_enabled=True, connection_type_var=SimpleNamespace(get=lambda: "internet"),
+        mode_var=SimpleNamespace(get=lambda: "type"), remote_config={"secret": "test-secret", "topic": "t"},
+        board=main.BoardHub(), typer=SimpleNamespace(is_running=lambda: False, stop=Mock()), root=Mock(),
+        on_status=Mock(), seen_clear_ids=OrderedDict(), clear_lock=threading.Lock())
+    app.clear_answer_board = lambda: main.App.clear_answer_board(app)
+    app.receive_clear_command = lambda payload: main.App.receive_clear_command(app, payload)
+    app.board.append("old answer")
+    good = clear_command(secret="test-secret")
+    stale = clear_command(secret="test-secret", id="stale", sent_at=time.time() - 120)
+
+    def lines(**kwargs):
+        for payload in ({**good, "secret": "wrong"}, stale):
+            yield "data: " + json.dumps({"event": "message", "message": json.dumps(payload)})
+        assert app.board.has_text()  # wrong secret and stale clears changed nothing
+        yield "data: " + json.dumps({"event": "message", "message": json.dumps(good)})
+        assert not app.board.has_text()
+        app.board.append("new answer")
+        yield "data: " + json.dumps({"event": "message", "message": json.dumps(good)})  # delivered twice
+        assert app.board.has_text()
+        raise EndTest()
+
+    response = Mock()
+    response.iter_lines = lines
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(main.requests, "get", Mock(return_value=response))
+    monkeypatch.setattr(main.pythoncom, "CoInitialize", lambda: None)
+    with pytest.raises(EndTest):
+        main.App.remote_watch_loop(app)
+
+
+def test_sender_reports_clear_delivery_over_lan_and_relay(monkeypatch):
+    app = SimpleNamespace(on_status=Mock())
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"paused": False, "clear": "done"}))
+    monkeypatch.setattr(main.requests, "post", post)
+    main.App._deliver_command(app, "http://x/", False, clear_command())
+    app.on_status.assert_called_with("Sent clear to receiving laptop.")
+    main.App._deliver_command(app, "https://ntfy.sh/t", True, clear_command())  # relay: no body to check
+    app.on_status.assert_called_with("Sent clear to receiving laptop.")
+    post.return_value = Mock(status_code=200, json=lambda: {"paused": False})  # older receiver ignored it
+    main.App._deliver_command(app, "http://x/", False, clear_command())
+    assert "Update the receiving laptop" in app.on_status.call_args.args[0]
+    post.return_value = Mock(status_code=409, json=lambda: {"error": "Enable the remote trigger on the receiving laptop first."})
+    main.App._deliver_command(app, "http://x/", False, clear_command())
+    assert "remote trigger" in app.on_status.call_args.args[0]
+    main.App._deliver_command(app, "http://x/", False, clear_command(sent_at=time.time() - 60))
+    assert "expired" in app.on_status.call_args.args[0]

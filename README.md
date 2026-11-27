@@ -64,6 +64,7 @@ While it's typing, switch to another app freely — generation pauses immediatel
 | **Pause** / **Resume** button | Manually pause or resume typing |
 | **Stop** button | Cancel the current job |
 | `Ctrl+Alt+P` | Global pause/resume hotkey, works from any app |
+| `Ctrl+Alt+X` | Global **Clear Answer Board** hotkey, works from any app. Empties the board and stops the current typing job (the Word document is not touched). In **Sends** mode it clears the **receiving** laptop's board over LAN or Internet Relay (authenticated, expires after 30 seconds, applied once). Needs the receiver's remote trigger enabled. |
 
 ## How it works
 

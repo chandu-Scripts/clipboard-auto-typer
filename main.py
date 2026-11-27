@@ -1,6 +1,7 @@
 import hmac
 import http.server
 import json
+import math
 import os
 import queue
 import re
@@ -51,6 +52,10 @@ ENTRY_SEPARATOR = "\n" + "-" * 40 + "\n"
 # can activate a window's menu bar on its own, which is what opened a new
 # untitled file via File > New).
 PAUSE_HOTKEY = "ctrl+alt+p"
+# Clears the Answer Board (and stops any typing job). Swallowed in every app,
+# including Word, so it can never trigger a Word shortcut. Changing the letter
+# is safe: everything (hotkey, labels) reads this constant.
+CLEAR_HOTKEY = "ctrl+alt+x"
 # A held key produces a stream of auto-repeat presses ~30ms apart; a real tap
 # is an isolated press. Presses closer together than this are treated as part
 # of one held run and produce a single toggle (see App.on_pause_hotkey) -
@@ -507,13 +512,15 @@ class LANRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 mic_result = app.receive_mic_command(payload)
             except ValueError as exc:
-                body = json.dumps({"error": str(exc)}).encode("utf-8")
-                self.send_response(409)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._reply_error(409, str(exc))
                 return
+        elif kind == "clear":
+            try:
+                mic_result = app.receive_clear_command(payload)
+            except ValueError as exc:
+                self._reply_error(409, str(exc))
+                return
+            reported_paused = False  # a clear also stops the running job
         elif kind in ("pause", "resume"):
             should_pause = kind == "pause"
             # Always handed to the Tk thread, which applies them in order;
@@ -536,6 +543,14 @@ class LANRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
         self.wfile.write(response_body)
+
+    def _reply_error(self, status, message):
+        body = json.dumps({"error": message}).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _start_typing(self, app, text):
         pythoncom.CoInitialize()
@@ -1191,6 +1206,21 @@ def foreground_is_answer_board():
         return False
 
 
+def remote_command_target(app, what):
+    """(url, is_relay) for a command to the receiving laptop, or None after
+    telling the user what is missing. `what` names the feature in the message."""
+    if not app.remote_config or not app.send_clipboard_remote_enabled:
+        app.on_status(f"Enable 'Send Clipboard to Remote Laptop' before using {what}.")
+        return None
+    if app.connection_type_var.get() == "lan":
+        ip = app.lan_receiver_ip_var.get().strip()
+        if not ip:
+            app.on_status("Enter the receiving laptop's LAN IP address first.")
+            return None
+        return f"http://{ip}:{app.remote_config.get('lan_port', LAN_DEFAULT_PORT)}/", False
+    return f"{NTFY_BASE_URL}/{app.remote_config['topic']}", True
+
+
 class ClipboardSettler:
     """Tells a polling loop when a new clipboard value is final: only once
     it has stayed the same for CLIPBOARD_SETTLE_SECONDS. Every change
@@ -1326,6 +1356,9 @@ class App:
         self.remote_status_label.pack(fill="x", padx=10, pady=(0, 6))
 
         tk.Label(self.type_container, text=f"Pause/Resume hotkey: {PAUSE_HOTKEY} (works from any app)", fg="gray").pack(
+            anchor="w", padx=10, pady=(0, 0)
+        )
+        tk.Label(self.type_container, text=f"Clear Answer Board hotkey: {CLEAR_HOTKEY} (works from any app)", fg="gray").pack(
             anchor="w", padx=10, pady=(0, 4)
         )
 
@@ -1358,7 +1391,7 @@ class App:
         # passive Relay: status settle on its own timer.
         self.test_connection_btn = tk.Button(send_remote_frame, text="Test Connection", command=self.test_connection)
         self.test_connection_btn.pack(side="left", padx=(6, 0))
-        tk.Label(self.send_container, text="Receiver mic hotkeys: Ctrl+Alt+O (Free) | Ctrl+Alt+M (Paid)",
+        tk.Label(self.send_container, text=f"Receiver hotkeys: Ctrl+Alt+O (Free mic) | Ctrl+Alt+M (Paid mic) | {CLEAR_HOTKEY} (Clear board)",
                  fg="gray", anchor="w").pack(fill="x", padx=10, pady=(0, 4))
         self.relay_status_label = tk.Label(self.send_container, text="Relay: Off", fg="gray", anchor="w")
         self.relay_status_label.pack(fill="x", padx=10, pady=(0, 6))
@@ -1424,6 +1457,8 @@ class App:
         self.hotkey_seq = 0
         self.mic_hotkeys = []
         self.mic_commands = queue.Queue(maxsize=32)
+        self.seen_clear_ids = OrderedDict()  # remote clears already applied (replay protection)
+        self.clear_lock = threading.Lock()
         threading.Thread(target=self._mic_command_worker, daemon=True).start()
         # Sender side: presses are turned into "set the receiver to X"
         # messages sent in order by one worker (see request_remote_pause).
@@ -1627,6 +1662,8 @@ class App:
     # ---- pause/stop controls ----
 
     def configure_mic_hotkeys(self, mode):
+        """(Re)registers the Ctrl+Alt+O/M mic hotkeys and the clear hotkey for
+        the current mode; mode=None just removes them (exit)."""
         for remove in self.mic_hotkeys:
             remove()
         self.mic_hotkeys = []
@@ -1643,6 +1680,13 @@ class App:
                 lambda engine=engine: self.root.after(0, handler, engine),
                 suppress=mode == "send", trigger_on_release=True)
             self.mic_hotkeys.append(remove)
+        # Clear works the same on one laptop (clears this board) and on two
+        # (the sender clears the receiver's board). Always swallowed, so the
+        # key never reaches Word or another app.
+        clear_handler = self.send_clear_hotkey if mode == "send" else self.local_clear_hotkey
+        self.mic_hotkeys.append(keyboard.add_hotkey(CLEAR_HOTKEY,
+            lambda: self.root.after(0, clear_handler),
+            suppress=True, trigger_on_release=True))
 
     def local_mic_hotkey(self, engine):
         """Types-mode Ctrl+Alt+O/M: the same command the sending laptop
@@ -1655,22 +1699,49 @@ class App:
             return
         self.on_status(f"Toggled {engine} mic on the Answer Board.")
 
+    def clear_answer_board(self):
+        """Empties the Answer Board and stops the typing job, so the rest of
+        a half-typed answer doesn't reappear on the empty board. Safe from any
+        thread (the board is locked, Tk work goes through root.after). The
+        Word document is left alone."""
+        if self.typer.is_running():
+            self.typer.stop()
+            self.root.after(0, self.reset_button_states)
+        self.board.clear()
+        self.board.set_status("idle", 0, 0)
+        self.on_status("Answer Board cleared.")
+
+    def local_clear_hotkey(self):
+        """Types-mode Ctrl+Alt+X: clear this laptop's board."""
+        self.clear_answer_board()
+
+    def receive_clear_command(self, payload):
+        """A clear sent from the sending laptop. Authenticated by the caller
+        (shared secret); this checks it is fresh and unseen, so a relayed
+        message that is delivered late or twice cannot wipe a new answer."""
+        if not self.remote_watch_enabled or self.mode_var.get() != "type":
+            raise ValueError("Enable the remote trigger on the receiving laptop first.")
+        command_id, sent = payload.get("id"), payload.get("sent_at")
+        if (not isinstance(command_id, str) or not 1 <= len(command_id) <= 80
+                or not isinstance(sent, (int, float)) or not math.isfinite(sent)
+                or not -10 <= time.time() - sent <= 30):
+            raise ValueError("Remote clear expired. Check both laptops' clocks and press again.")
+        with self.clear_lock:
+            if command_id in self.seen_clear_ids:
+                return {"clear": "duplicate"}
+            self.seen_clear_ids[command_id] = None
+            if len(self.seen_clear_ids) > 2048:
+                self.seen_clear_ids.popitem(last=False)
+        self.clear_answer_board()
+        return {"clear": "done"}
+
     def send_mic_hotkey(self, engine):
         if self.mode_var.get() != "send":
             return
-        if not self.remote_config or not self.send_clipboard_remote_enabled:
-            self.on_status("Enable 'Send Clipboard to Remote Laptop' before using remote mic hotkeys.")
+        target = remote_command_target(self, "remote mic hotkeys")
+        if target is None:
             return
-        if self.connection_type_var.get() == "lan":
-            ip = self.lan_receiver_ip_var.get().strip()
-            if not ip:
-                self.on_status("Enter the receiving laptop's LAN IP address first.")
-                return
-            url = f"http://{ip}:{self.remote_config.get('lan_port', LAN_DEFAULT_PORT)}/"
-            relay = False
-        else:
-            url = f"{NTFY_BASE_URL}/{self.remote_config['topic']}"
-            relay = True
+        url, relay = target
         payload = {"kind": "mic-toggle", "engine": engine, "id": str(uuid.uuid4()),
                    "sent_at": time.time(), "secret": self.remote_config["secret"]}
         try:
@@ -1678,33 +1749,63 @@ class App:
         except queue.Full:
             self.on_status("Too many pending mic commands. Wait for the connection and try again.")
 
+    def send_clear_hotkey(self):
+        """Sends-mode Ctrl+Alt+X: clear the receiving laptop's Answer Board.
+        Goes through the same ordered queue as the mic commands, so it can't
+        overtake or be overtaken by them."""
+        if self.mode_var.get() != "send":
+            return
+        target = remote_command_target(self, "the remote clear hotkey")
+        if target is None:
+            return
+        url, relay = target
+        payload = {"kind": "clear", "id": str(uuid.uuid4()),
+                   "sent_at": time.time(), "secret": self.remote_config["secret"]}
+        try:
+            self.mic_commands.put_nowait((url, relay, payload))
+        except queue.Full:
+            self.on_status("Too many pending commands. Wait for the connection and try again.")
+
     def _mic_command_worker(self):
         while True:
             url, relay, payload = self.mic_commands.get()
             try:
-                if time.time() - payload["sent_at"] > 30:
-                    self.on_status("Remote mic command expired; press the shortcut again.")
-                    continue
-                response = requests.post(url, data=json.dumps(payload),
-                    headers={"Content-Type": "text/plain"}, timeout=10)
-                if response.status_code != 200:
-                    if not relay:
-                        try:
-                            message = response.json().get("error", "Receiver rejected the mic command.")
-                        except ValueError:
-                            message = "Receiver rejected the mic command. Update both laptops."
-                        self.on_status(message)
-                    else:
-                        self.on_status("Relay rejected the mic command. Check the connection.")
-                    continue
-                if not relay and response.json().get("mic_command") not in ("queued", "duplicate"):
-                    self.on_status("Update the receiving laptop to support remote mic controls.")
-                    continue
-                self.on_status(f"Sent {payload['engine']} mic toggle to receiving laptop.")
+                self._deliver_command(url, relay, payload)
             except Exception:
-                self.on_status("Could not deliver the mic command. Check the connection before trying again.")
+                what = "clear command" if payload.get("kind") == "clear" else "mic command"
+                self.on_status(f"Could not deliver the {what}. Check the connection before trying again.")
             finally:
                 self.mic_commands.task_done()
+
+    def _deliver_command(self, url, relay, payload):
+        """Posts one queued command (mic toggle or clear) and reports the outcome."""
+        is_clear = payload.get("kind") == "clear"
+        what = "clear command" if is_clear else "mic command"
+        if time.time() - payload["sent_at"] > 30:
+            self.on_status(f"Remote {what} expired; press the shortcut again.")
+            return
+        response = requests.post(url, data=json.dumps(payload),
+            headers={"Content-Type": "text/plain"}, timeout=10)
+        if response.status_code != 200:
+            if not relay:
+                try:
+                    message = response.json().get("error", f"Receiver rejected the {what}.")
+                except ValueError:
+                    message = f"Receiver rejected the {what}. Update both laptops."
+                self.on_status(message)
+            else:
+                self.on_status(f"Relay rejected the {what}. Check the connection.")
+            return
+        if is_clear:
+            if not relay and response.json().get("clear") not in ("done", "duplicate"):
+                self.on_status("Update the receiving laptop to support the remote clear.")
+                return
+            self.on_status("Sent clear to receiving laptop.")
+            return
+        if not relay and response.json().get("mic_command") not in ("queued", "duplicate"):
+            self.on_status("Update the receiving laptop to support remote mic controls.")
+            return
+        self.on_status(f"Sent {payload['engine']} mic toggle to receiving laptop.")
 
     def receive_mic_command(self, payload):
         if not self.remote_watch_enabled or self.mode_var.get() != "type":
@@ -2216,6 +2317,12 @@ class App:
                         if kind == "mic-toggle":
                             try:
                                 self.receive_mic_command(payload)
+                            except ValueError as exc:
+                                self.on_status(str(exc))
+                            continue
+                        if kind == "clear":
+                            try:
+                                self.receive_clear_command(payload)
                             except ValueError as exc:
                                 self.on_status(str(exc))
                             continue

@@ -1,0 +1,97 @@
+# CLAUDE.md
+
+Guidance for Claude Code working in this repo ("Clipboard Auto Typer" + Answer Board).
+
+## Talking to the user
+- Reply in **Tenglish**: Telugu written in English letters ("em chesthunnaav", "pani chesthundi"). Never Telugu script. Keep technical terms in English.
+- Keep explanations simple. When listing issues, give one short line each, numbered, so they can be fixed one by one.
+- The user wants evidence before fixes: investigate/prove a root cause first, then propose the fix.
+
+## What the app is
+Used for mock interviews and personal practice meetings (user's stated purpose), not real interviews.
+
+A Windows-only Tkinter tray app (runs under `pythonw.exe`, no console). One install runs in one of two **modes**:
+
+- **Types (receiver)** – takes text and writes it out, word by word at a WPM speed, to:
+  - **Word** (via COM `Document.Content.InsertAfter`, not keystrokes), and/or
+  - the **Answer Board** web page (`http://localhost:8766/`).
+  The *Output* setting picks `word`, `web` or `both`.
+  Text comes from either:
+  - **Enable Clipboard Auto-Type** – this laptop's own clipboard (single-laptop use), or
+  - **Enable Web Remote Trigger** – text sent from another laptop.
+- **Sends (sender)** – watches this laptop's clipboard and sends each settled copy, plus pause and mic commands, to the receiver.
+
+Transport between laptops (*Connection* setting):
+- **LAN** – sender POSTs JSON straight to the receiver's HTTP server on port **8765**.
+- **Internet relay** – both sides use the public **ntfy.sh** topic (receiver subscribes with SSE).
+
+## Files
+| File | Role |
+|---|---|
+| `main.py` | Entire backend: settings, `AutoTyper`, LAN server, Answer Board server, relay loops, hotkeys, tray, watchdog |
+| `board.html` | Answer Board UI: Live / History / Self Intro tabs, keyword highlight, font/size, Copy/Save/Clear, Settings |
+| `board-speech.js` | Mic engines (Free = browser SpeechRecognition, Paid = Speechmatics), ordered phrase delivery queue, Ctrl+Alt+O/M on the page, remote mic control |
+| `speech-audio-worklet.js` | AudioWorklet: float audio → 16-bit PCM chunks for Speechmatics |
+| `speech_config.py` | Speechmatics key stored DPAPI-encrypted in `speech_credentials.json`; mints 60 s realtime tokens |
+| `remote_mic.py` | `RemoteMicControls`: routes mic commands to the one board tab that enabled remote control; dedups ids; rejects commands older than 30 s |
+| `keywords.txt` | Sample keyword list; not auto-loaded – user uploads it on the board (highlighting + Speechmatics `additional_vocab`) |
+| `start.bat` | Uses `.venv` if present, checks imports, starts `main.py` with `pythonw` |
+| `remote_config.example.json` | Template for `remote_config.json` (`topic`, `secret`, `lan_port`, `lan_receiver_ip`) |
+| `tests/` | pytest + Playwright tests (see below) |
+
+Git-ignored runtime files next to `main.py`: `remote_config.json` (shared secret – both laptops must have the same one), `app_settings.json` (auto-saved every 5 s), `speech_credentials.json`, `crash.log`.
+
+## Main flows in `main.py`
+- **Typing**: `handle_new_clipboard_text(text)` is the single entry point for every source (local clipboard, LAN, relay). It tokenizes, calls `typer.stop_and_wait()` (a new text *replaces* the running job), opens Word if needed, starts the board server if needed, then `AutoTyper.start(...)`.
+- **`AutoTyper`**: own thread; pauses on manual pause (`running_event`) and, for Word output, while Word isn't the foreground window (a window titled "Answer Board" also counts as focused). Mirrors text to `BoardHub`.
+- **Local clipboard**: `clipboard_watch_loop` → `_clipboard_watch_step`. Uses `ClipboardSettler` (copy must be unchanged for 0.7 s). Copies made while the Answer Board is the foreground window are ignored so the board never re-types its own text. A copy is marked handled only if typing actually started.
+- **LAN receiver**: `LANServer` + `LANRequestHandler` – one `POST /`, JSON with `secret` and `kind`: `text` (typed on a new thread), `pause`/`resume`, `mic-toggle`, `heartbeat`. Reply includes `paused`.
+- **Relay receiver**: `remote_watch_loop` (SSE to `ntfy.sh/<topic>/sse`, backoff up to 30 s).
+- **Sender**: `clipboard_to_remote_loop`, `heartbeat_sender_loop` (5 s), `relay_health_loop`, `connection_status_ticker` (peer "Connected" if heartbeat < 12 s old).
+- **Answer Board server**: `BoardServer` + `BoardRequestHandler` on port 8766, binds `0.0.0.0`. Non-localhost clients need `?s=<secret>`. Host-header check, `X-Board: 1` header required on POSTs, strict CSP. Routes: `/`, `/stream` (SSE: snapshot/append/clear/status/mic-command), `/append`, `/clear`, `/speech/settings|token|control` (localhost only). `BoardHub` holds the text and fans out to subscriber queues.
+- **Settings**: `apply_saved_settings` restores mode, connection, path, WPM, font, output and re-enables Clipboard Auto-Type / Remote Trigger / Send if they were on.
+- **Tray**: closing the window hides to tray; only tray → Exit quits (`exit_app`).
+
+## Hotkeys
+| Keys | Mode | Effect |
+|---|---|---|
+| Ctrl+Alt+P | both | Types: pause/resume local job. Sends: pause/resume the receiver. Global, suppressed. |
+| Ctrl+Alt+O / Ctrl+Alt+M | Sends | Toggle receiver board's Free / Paid mic over LAN/relay (suppressed). |
+| Ctrl+Alt+O / Ctrl+Alt+M | Types | Toggle this laptop's board mic from any app via `local_mic_hotkey` (not suppressed). Needs board Settings → "Enable remote mic control". While that is on, the board ignores its own copy of the shortcut so it never toggles twice. |
+
+## Commands
+```
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest tests -q      # run from repo root
+start.bat                                           # or: python main.py
+```
+- Always run tests as `python -m pytest` from the repo root (no conftest; tests `import main` and import fixtures from each other).
+- Browser tests use the installed **Chrome** (`channel="chrome"`), fake mic, mocked Speechmatics. DPAPI tests must run as the normal Windows user.
+- `test_remote_control_setup_requires_local_origin_and_connected_tab` is occasionally flaky (WinError 10053); re-run before treating it as a regression.
+- Nothing in tests opens Word, the tray, or the real clipboard. Don't launch the real app to "verify" without asking – it takes over the user's clipboard and global hotkeys.
+
+## Hard-won rules (read before changing threading code)
+- **Tk from background threads**: every `*_var.get()` / `root.after()` / widget call from a non-main thread is marshalled to the Tk main thread. Proven on this machine (Python 3.14.5, Tk 8.6.15):
+  - before `root.mainloop()` starts → `RuntimeError: main thread is not in main loop` after ~1 s;
+  - while the main thread is busy → the background thread **blocks** until it is free (no error);
+  - window withdrawn to tray → works normally.
+  So a frozen main thread freezes every loop, and a slow `App.__init__` can kill threads at startup. A `try/except` whose `except` calls `on_status()` can itself raise and kill the thread. Prefer not touching Tk from threads; never hold a lock while making a Tk call.
+- **Watchdog** (`start_tk_watchdog`): if the Tk main thread is silent ≥ 30 s (sleep/standby excluded), it writes `WATCHDOG: Tk main thread unresponsive ... stacks of all threads` to `crash.log`, then `responsive again`. Use these stacks to find hangs.
+- `crash.log` is mostly `still running` lines (once a minute). Real problems are `Unhandled exception in ...` and `WATCHDOG` entries. Thread deaths are logged via `threading.excepthook`.
+- Keep local Clipboard Auto-Type and the LAN/relay receiver behaving the same – both must go through `handle_new_clipboard_text`.
+- `keyboard` hotkeys with `suppress=True` run their callback inside the OS keyboard hook; keep those callbacks tiny.
+
+## Known open issues (not fixed yet)
+1. Intermittent: after a few idle minutes, copies stop reaching the receiver until both apps are restarted. Root cause unproven – waiting for `WATCHDOG` stacks / `Unhandled exception` entries from both laptops' `crash.log`.
+2. Startup race: background threads start in `App.__init__` before `mainloop()` (seen: `relay_health_loop` died 2026-11-25).
+3. LAN heartbeat ignores HTTP status, so a wrong secret still shows "Connected".
+4. Failed pause commands are not retried (`_pause_worker`).
+5. Relay text is handled on the SSE thread; relay messages > ~4 KB may be dropped (ntfy limit, untested).
+6. Exit doesn't stop the typer/board server or unhook Ctrl+Alt+P; switching to Sends doesn't stop the board server.
+7. Board: one rejected phrase blocks the delivery queue forever; reconnect or keyword change wipes local edits; Clear is one click; paid stop can lose last words if the flush times out; `crypto.randomUUID()` without fallback at startup.
+8. Security: secret sent in plaintext on public ntfy.sh and in `?s=` URLs; LAN secret compared with `!=`; LAN request bodies uncapped.
+
+## Git
+- Line endings: Git warns LF→CRLF on Windows; that's expected.
+- Branch before committing when on `main`; commit/push only when the user asks.

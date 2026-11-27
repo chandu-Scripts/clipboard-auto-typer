@@ -34,12 +34,13 @@ Transport between laptops (*Connection* setting):
 | `speech-audio-worklet.js` | AudioWorklet: float audio → 16-bit PCM chunks for Speechmatics |
 | `speech_config.py` | Speechmatics key stored DPAPI-encrypted in `speech_credentials.json`; mints 60 s realtime tokens |
 | `remote_mic.py` | `RemoteMicControls`: routes mic commands to the one board tab that enabled remote control; dedups ids; rejects commands older than 30 s |
+| `single_instance.py` | `SingleInstance`: only one copy of the app at a time; a newer copy replaces the running one (see "Single instance" below) |
 | `keywords.txt` | Sample keyword list; not auto-loaded – user uploads it on the board (highlighting + Speechmatics `additional_vocab`) |
 | `start.bat` | Uses `.venv` if present, checks imports, starts `main.py` with `pythonw` |
 | `remote_config.example.json` | Template for `remote_config.json` (`topic`, `secret`, `lan_port`, `lan_receiver_ip`) |
 | `tests/` | pytest + Playwright tests (see below) |
 
-Git-ignored runtime files next to `main.py`: `remote_config.json` (shared secret – both laptops must have the same one), `app_settings.json` (auto-saved every 5 s), `speech_credentials.json`, `crash.log`.
+Git-ignored runtime files next to `main.py`: `remote_config.json` (shared secret – both laptops must have the same one), `app_settings.json` (auto-saved every 5 s), `speech_credentials.json`, `crash.log`, `instance.pid` (PID + start time of the running copy).
 
 ## Main flows in `main.py`
 - **Typing**: `handle_new_clipboard_text(text)` is the single entry point for every source (local clipboard, LAN, relay). It tokenizes, calls `typer.stop_and_wait()` (a new text *replaces* the running job), opens Word if needed, starts the board server if needed, then `AutoTyper.start(...)`.
@@ -50,7 +51,9 @@ Git-ignored runtime files next to `main.py`: `remote_config.json` (shared secret
 - **Sender**: `clipboard_to_remote_loop`, `heartbeat_sender_loop` (5 s), `relay_health_loop`, `connection_status_ticker` (peer "Connected" if heartbeat < 12 s old).
 - **Answer Board server**: `BoardServer` + `BoardRequestHandler` on port 8766, binds `0.0.0.0`. Non-localhost clients need `?s=<secret>`. Host-header check, `X-Board: 1` header required on POSTs, strict CSP. Routes: `/`, `/stream` (SSE: snapshot/append/clear/status/mic-command), `/append`, `/clear`, `/speech/settings|token|control` (localhost only). `BoardHub` holds the text and fans out to subscriber queues.
 - **Settings**: `apply_saved_settings` restores mode, connection, path, WPM, font, output and re-enables Clipboard Auto-Type / Remote Trigger / Send if they were on.
-- **Tray**: closing the window hides to tray; only tray → Exit quits (`exit_app`).
+- **Tray**: closing the window hides to tray; only tray → Exit quits (`exit_app`). After `mainloop()` ends, `main()` calls `os._exit(0)` so no leftover request thread keeps the process alive.
+- **Single instance** (`single_instance.py`, wired in `main()`): a named mutex (`Local\ClipboardAutoTyper.lock`) marks the running copy. Starting a second copy sets a named event; the running copy listens (`watch_for_replacement`) and runs `exit_app` on the Tk thread. If it hasn't released the mutex within 3 s (frozen app can't listen) the new copy kills it — but only if the PID in `instance.pid` still has the same process start time, so a reused PID is never killed. If the old copy can't be removed, the new one logs to `crash.log` and exits. Consequences: killing a frozen app can leave a ghost tray icon until the mouse hovers it; the replaced copy's typing job is lost (partial text stays in Word); a copy started before this feature existed doesn't listen, so close it from its tray once.
+- **Typing jobs** (`AutoTyper`): each `start()` gets its own stop `Event` (never reuse/clear a shared one — a job slow to stop would then keep typing next to its replacement). Writes happen under `_write_lock` with a stop check; only the current job sets board/status text (`_set_board_status`); `handle_new_clipboard_text` holds `job_lock` from stop to start so clipboard/LAN/relay threads take turns (latest copy wins).
 
 ## Hotkeys
 | Keys | Mode | Effect |
@@ -88,7 +91,7 @@ start.bat                                           # or: python main.py
 3. LAN heartbeat ignores HTTP status, so a wrong secret still shows "Connected".
 4. Failed pause commands are not retried (`_pause_worker`).
 5. Relay text is handled on the SSE thread; relay messages > ~4 KB may be dropped (ntfy limit, untested).
-6. Exit doesn't stop the typer/board server or unhook Ctrl+Alt+P; switching to Sends doesn't stop the board server.
+6. `exit_app` doesn't stop the typer/board server or unhook Ctrl+Alt+P itself (process exit via `os._exit` cleans up); switching to Sends doesn't stop the board server.
 7. Board: one rejected phrase blocks the delivery queue forever; reconnect or keyword change wipes local edits; Clear is one click; paid stop can lose last words if the flush times out; `crypto.randomUUID()` without fallback at startup.
 8. Security: secret sent in plaintext on public ntfy.sh and in `?s=` URLs; LAN secret compared with `!=`; LAN request bodies uncapped.
 

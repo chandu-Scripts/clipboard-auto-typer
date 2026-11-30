@@ -312,6 +312,7 @@ def hotkey_hook_problem():
     return None
 
 
+EXIT_GRACE_SECONDS = 3.0    # tray Exit: leave anyway if a frozen window never gets to it
 STALL_BUSY_SECONDS = 15.0   # a Word call / job start stuck this long => dump every thread's stack
 SLOW_CALL_SECONDS = 2.0     # log Word calls slower than this
 TK_STALL_SECONDS = 30.0     # Tk main thread silent this long => dump every thread's stack
@@ -1312,6 +1313,87 @@ def remote_command_target(app, what):
     return f"{NTFY_BASE_URL}/{app.remote_config['topic']}", True
 
 
+class SafeTk(tk.Tk):
+    """tk.Tk whose after() never blocks a background thread.
+
+    Tk runs every cross-thread call on its main thread and the caller waits
+    for it. If the main loop stops (a Windows menu loop after a lone Alt
+    press, a modal dialog, a hang) every thread that calls root.after() or
+    reads a Tk variable freezes with it: crash.log showed the typing thread
+    stuck in on_progress -> root.after, so typing stopped mid-paragraph and
+    the next copy never started. From a background thread, after() now only
+    queues the call; the main thread runs it as soon as it is responsive."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._owner_thread = threading.current_thread()
+        self._queued_calls = queue.SimpleQueue()
+        tk.Tk.after(self, 50, self._drain_queued_calls)
+
+    def after(self, ms, func=None, *args):
+        if func is None or threading.current_thread() is self._owner_thread:
+            return super().after(ms, func, *args) if func is not None else super().after(ms)
+        self._queued_calls.put((ms, func, args))
+        return None
+
+    def _drain_queued_calls(self):
+        try:
+            while True:
+                try:
+                    ms, func, args = self._queued_calls.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if ms == 0:
+                        func(*args)
+                    else:
+                        tk.Tk.after(self, ms, func, *args)
+                except tk.TclError:
+                    return  # the window was destroyed
+                except Exception:
+                    self.report_callback_exception(*sys.exc_info())  # one bad callback must not stop the rest
+        finally:
+            try:
+                tk.Tk.after(self, 50, self._drain_queued_calls)
+            except tk.TclError:
+                pass
+
+
+def _mirrored(var_class):
+    """A Tk variable whose get() from a background thread returns the last
+    value seen on the main thread instead of waiting for Tk (which blocks for
+    as long as the main loop is stuck). Writes (the user typing in an Entry,
+    set() calls) refresh the copy through a trace; a value that is momentarily
+    invalid (an empty number box) keeps the last good one."""
+
+    class Mirrored(var_class):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._owner_thread = threading.current_thread()
+            self._mirror = var_class.get(self)
+            self.trace_add("write", self._refresh_mirror)
+
+        def _refresh_mirror(self, *_):
+            try:
+                self._mirror = var_class.get(self)
+            except (tk.TclError, ValueError):
+                pass
+
+        def get(self):
+            if threading.current_thread() is self._owner_thread:
+                value = var_class.get(self)
+                self._mirror = value
+                return value
+            return self._mirror
+
+    Mirrored.__name__ = "Mirrored" + var_class.__name__
+    return Mirrored
+
+
+MirroredStringVar = _mirrored(tk.StringVar)
+MirroredIntVar = _mirrored(tk.IntVar)
+
+
 class ClipboardSettler:
     """Tells a polling loop when a new clipboard value is final: only once
     it has stayed the same for CLIPBOARD_SETTLE_SECONDS. Every change
@@ -1360,7 +1442,7 @@ class App:
         mode_frame = tk.Frame(root)
         mode_frame.pack(fill="x", padx=10, pady=(12, 6))
         tk.Label(mode_frame, text="This laptop:").pack(side="left")
-        self.mode_var = tk.StringVar(value="type")
+        self.mode_var = MirroredStringVar(value="type")
         tk.Radiobutton(
             mode_frame, text="Types (into Word)", variable=self.mode_var, value="type", command=self.on_mode_change
         ).pack(side="left", padx=(6, 0))
@@ -1376,7 +1458,7 @@ class App:
         connection_frame = tk.Frame(root)
         connection_frame.pack(fill="x", padx=10, pady=(0, 6))
         tk.Label(connection_frame, text="Connection:").pack(side="left")
-        self.connection_type_var = tk.StringVar(value="internet")
+        self.connection_type_var = MirroredStringVar(value="internet")
         tk.Radiobutton(
             connection_frame, text="Internet Relay", variable=self.connection_type_var, value="internet",
             command=self.on_connection_type_change,
@@ -1392,7 +1474,7 @@ class App:
         path_frame = tk.Frame(self.type_container)
         path_frame.pack(fill="x", padx=10, pady=(0, 6))
         tk.Label(path_frame, text="Word document:").pack(side="left")
-        self.file_path_var = tk.StringVar()
+        self.file_path_var = MirroredStringVar()
         self.file_path_entry = tk.Entry(path_frame, textvariable=self.file_path_var)
         self.file_path_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
         self.browse_btn = tk.Button(path_frame, text="Browse...", command=self.browse_file)
@@ -1401,7 +1483,7 @@ class App:
         output_frame = tk.Frame(self.type_container)
         output_frame.pack(fill="x", padx=10, pady=(0, 6))
         tk.Label(output_frame, text="Output:").pack(side="left")
-        self.output_var = tk.StringVar(value="word")
+        self.output_var = MirroredStringVar(value="word")
         for label, value in (("Word", "word"), ("Web page", "web"), ("Both", "both")):
             tk.Radiobutton(
                 output_frame, text=label, variable=self.output_var, value=value, command=self.on_output_change
@@ -1414,17 +1496,17 @@ class App:
         font_frame = tk.Frame(self.type_container)
         font_frame.pack(fill="x", padx=10, pady=(0, 6))
         tk.Label(font_frame, text="Font:").pack(side="left")
-        self.font_name_var = tk.StringVar(value=WORD_DEFAULT_FONT_NAME)
+        self.font_name_var = MirroredStringVar(value=WORD_DEFAULT_FONT_NAME)
         tk.Entry(font_frame, textvariable=self.font_name_var, width=16).pack(side="left", padx=(6, 12))
         tk.Label(font_frame, text="Size:").pack(side="left")
-        self.font_size_var = tk.IntVar(value=WORD_DEFAULT_FONT_SIZE)
+        self.font_size_var = MirroredIntVar(value=WORD_DEFAULT_FONT_SIZE)
         tk.Spinbox(font_frame, from_=6, to=96, textvariable=self.font_size_var, width=4).pack(side="left", padx=(6, 0))
 
         control_frame = tk.Frame(self.type_container)
         control_frame.pack(fill="x", padx=10, pady=(0, 6))
 
         tk.Label(control_frame, text="Speed (WPM):").pack(side="left")
-        self.wpm_var = tk.IntVar(value=80)
+        self.wpm_var = MirroredIntVar(value=80)
         tk.Scale(
             control_frame, from_=20, to=300, orient="horizontal", variable=self.wpm_var, length=200
         ).pack(side="left", padx=(4, 20))
@@ -1465,7 +1547,7 @@ class App:
         # on_connection_type_change, not by mode alone.
         self.lan_ip_frame = tk.Frame(self.send_container)
         tk.Label(self.lan_ip_frame, text="Receiver's LAN IP:").pack(side="left")
-        self.lan_receiver_ip_var = tk.StringVar()
+        self.lan_receiver_ip_var = MirroredStringVar()
         tk.Entry(self.lan_ip_frame, textvariable=self.lan_receiver_ip_var, width=16).pack(side="left", padx=(6, 0))
 
         send_remote_frame = tk.Frame(self.send_container)
@@ -1598,17 +1680,35 @@ class App:
         self.root.lift()
         self.root.focus_force()
 
+    def request_exit(self, icon=None, item=None):
+        """Tray -> Exit. Runs on the tray thread, which must not touch Tk: if
+        the window is frozen that would hang the very button the user pressed
+        to get out. The real exit is queued for the Tk thread; if the Tk thread
+        never gets to it, the process leaves anyway after EXIT_GRACE_SECONDS."""
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()  # the icon disappears at once
+            except Exception:
+                pass
+        self.root.after(0, self.exit_app)
+        fallback = threading.Timer(EXIT_GRACE_SECONDS, os._exit, args=(0,))
+        fallback.daemon = True
+        fallback.start()
+
     def exit_app(self, icon=None, item=None):
         self.configure_mic_hotkeys(None)
         self.stop_remote_watch()  # closes the LAN server socket cleanly, if one was open
         if self.tray_icon is not None:
-            self.tray_icon.stop()
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass  # already stopped by request_exit
         self.root.after(0, self.root.destroy)
 
     def run_tray_icon(self):
         menu = pystray.Menu(
             pystray.MenuItem("Show Window", self.show_window, default=True),
-            pystray.MenuItem("Exit", self.exit_app),
+            pystray.MenuItem("Exit", self.request_exit),
         )
         self.tray_icon = pystray.Icon("clipboard_auto_typer", create_tray_icon_image(), "Clipboard Auto Typer", menu)
         self.tray_icon.run()  # blocks this thread until self.tray_icon.stop() is called
@@ -2854,7 +2954,7 @@ def main():
         )
         return
 
-    root = tk.Tk()
+    root = SafeTk()
     # Tkinter already intercepts exceptions raised inside widget callbacks
     # (button commands, etc.) - by default it just prints them to stderr,
     # invisible under pythonw.exe. Route those into the same log too.

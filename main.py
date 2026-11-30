@@ -366,6 +366,7 @@ def start_tk_watchdog(root, extra_check=None):
     extra_check() (also Tk-free) may return a text describing another stall,
     e.g. a Word call that never returns; that is dumped the same way, once."""
     state = {"tick": time.monotonic()}
+    stop_event = threading.Event()
 
     def tick():
         state["tick"] = time.monotonic()
@@ -380,7 +381,8 @@ def start_tk_watchdog(root, extra_check=None):
         extra_active = False
         last_loop = time.monotonic()
         while True:
-            time.sleep(WATCHDOG_POLL_SECONDS)
+            if stop_event.wait(WATCHDOG_POLL_SECONDS):
+                return  # only tests stop it; the app's watchdog runs until the process ends
             now = time.monotonic()
             if now - last_loop > WATCHDOG_POLL_SECONDS * 3:
                 state["tick"] = now  # system was suspended, not a hang
@@ -413,6 +415,7 @@ def start_tk_watchdog(root, extra_check=None):
 
     root.after(0, tick)
     threading.Thread(target=watch, name="tk_watchdog", daemon=True).start()
+    return stop_event
 
 
 def tokenize(text):

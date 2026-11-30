@@ -86,9 +86,14 @@ def test_waiting_for_job_lock_is_tracked_and_logged():
 def test_watchdog_dumps_all_threads_once_for_an_extra_stall_then_reports_it_cleared(monkeypatch):
     monkeypatch.setattr(main, "WATCHDOG_POLL_SECONDS", 0.05)
     answers = iter(["typing job stuck 99s inside 'Word write'"] * 3 + [None] * 1000)
-    main.start_tk_watchdog(Mock(), lambda: next(answers))
-    assert wait_for(lambda: "that stall has cleared" in log_text())
-    text = log_text()
+    stop = main.start_tk_watchdog(Mock(), lambda: next(answers))
+    try:
+        assert wait_for(lambda: "that stall has cleared" in log_text())
+        text = log_text()
+    finally:
+        # A leaked watchdog thread would outlive the test and, once the temp log
+        # path is restored, write its dumps into the developer's real crash.log.
+        stop.set()
     assert text.count("WATCHDOG: typing job stuck 99s") == 1  # reported once, not every poll
     assert "--- thread 'tk_watchdog'" in text and "Tk main thread unresponsive" not in text
 

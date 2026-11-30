@@ -16,8 +16,12 @@ import pytest
 import main
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def safe_root():
+    """One Tk root for the whole module. Creating Tk repeatedly under pytest's
+    default fd-level output capture fails intermittently ("Can't find a usable
+    tk.tcl": Tcl's script reads collide with the captured file descriptors);
+    the same code passes every time with -s or --capture=sys."""
     root = main.SafeTk()
     root.withdraw()
     yield root
@@ -38,28 +42,27 @@ def in_thread(fn):
     return thread, out
 
 
-def test_plain_tk_blocks_a_background_thread_while_the_main_thread_is_busy():
-    """Documents the problem this fixes (if Tk ever stops doing this, the fix is no longer needed)."""
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        var = tk.StringVar(master=root, value="x")
-        seen = {}
+def test_plain_tk_calls_block_a_background_thread_while_the_main_thread_is_busy(safe_root):
+    """Documents the problem this fixes (if Tk ever stops doing this, the fix is no longer needed).
+    Uses the base tkinter implementations directly, i.e. what the app did before SafeTk."""
+    plain_var = tk.StringVar(master=safe_root, value="x")  # an ordinary, non-mirrored variable
+    seen = {}
 
-        def busy_callback():
-            """The main thread is inside mainloop but stuck in a long callback (as in the freeze)."""
-            seen["thread"], seen["out"] = in_thread(var.get)
-            time.sleep(0.5)
-            seen["finished_while_busy"] = "seconds" in seen["out"]
-            root.after(50, root.quit)
+    def busy_callback():
+        """The main thread is inside mainloop but stuck in a long callback (as in the freeze)."""
+        seen["var_thread"], seen["var"] = in_thread(lambda: tk.Variable.get(plain_var))
+        seen["after_thread"], seen["after"] = in_thread(lambda: tk.Tk.after(safe_root, 0, lambda: None))
+        time.sleep(0.5)
+        seen["finished_while_busy"] = ("seconds" in seen["var"], "seconds" in seen["after"])
+        safe_root.after(50, safe_root.quit)
 
-        root.after(0, busy_callback)
-        root.mainloop()
-        seen["thread"].join(5)
-        assert seen["finished_while_busy"] is False  # it waited for the main thread...
-        assert seen["out"]["seconds"] >= 0.4 and seen["out"]["result"] == "x"  # ...and only then got its answer
-    finally:
-        root.destroy()
+    safe_root.after(0, busy_callback)
+    safe_root.mainloop()
+    seen["var_thread"].join(5)
+    seen["after_thread"].join(5)
+    assert seen["finished_while_busy"] == (False, False)  # both waited for the main thread...
+    assert seen["var"]["seconds"] >= 0.4 and seen["var"]["result"] == "x"  # ...and only then got their answer
+    assert seen["after"]["seconds"] >= 0.4
 
 
 def test_after_from_a_thread_returns_at_once_and_runs_when_the_main_loop_is_back(safe_root):
@@ -86,9 +89,9 @@ def test_after_on_the_main_thread_behaves_as_before(safe_root):
     assert ran == [1]
 
 
-def test_one_failing_queued_call_does_not_stop_the_rest(safe_root):
+def test_one_failing_queued_call_does_not_stop_the_rest(safe_root, monkeypatch):
     ran = []
-    safe_root.report_callback_exception = Mock()
+    monkeypatch.setattr(safe_root, "report_callback_exception", Mock())
     thread, _ = in_thread(lambda: (safe_root.after(0, lambda: 1 / 0), safe_root.after(0, ran.append, "after the error")))
     thread.join(2)
     deadline = time.time() + 3

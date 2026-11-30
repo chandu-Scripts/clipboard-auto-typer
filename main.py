@@ -1,3 +1,5 @@
+import contextlib
+import ctypes
 import hmac
 import http.server
 import json
@@ -276,6 +278,17 @@ def log_still_alive():
 _hook_problem_logged = False
 
 
+def log_event(message):
+    """One 'EVENT ...' line in crash.log: what was sent, received, started or
+    finished. Lines from the sending and the receiving laptop can be lined up
+    by time to see exactly where a copy stopped travelling."""
+    try:
+        with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] EVENT {message}\n")
+    except OSError:
+        pass
+
+
 def log_hotkey(message):
     """One 'HOTKEY ...' line in crash.log. Global hotkeys fail silently (the
     OS just stops delivering the key), so these lines are the only way to tell
@@ -299,6 +312,8 @@ def hotkey_hook_problem():
     return None
 
 
+STALL_BUSY_SECONDS = 15.0   # a Word call / job start stuck this long => dump every thread's stack
+SLOW_CALL_SECONDS = 2.0     # log Word calls slower than this
 TK_STALL_SECONDS = 30.0     # Tk main thread silent this long => dump every thread's stack
 WATCHDOG_POLL_SECONDS = 5.0
 
@@ -312,21 +327,56 @@ def _format_all_thread_stacks():
     return "".join(parts)
 
 
-def start_tk_watchdog(root):
+def describe_gui_thread():
+    """What the Tk main thread's window is doing at the Windows level, for the
+    watchdog's dump: a Tk app whose main loop is stuck in a Windows menu loop
+    (a lone Alt / F10 press), a move/resize drag or a popup menu stops running
+    all its timers, and Python's own stack looks idle ("in mainloop") then."""
+    try:
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                        ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                        ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                        ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                        ("rcCaret", ctypes.c_long * 4)]
+
+        user32 = ctypes.WinDLL("user32")
+        user32.GetGUIThreadInfo.argtypes = [ctypes.c_ulong, ctypes.POINTER(GUITHREADINFO)]
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not user32.GetGUIThreadInfo(threading.main_thread().native_id, ctypes.byref(info)):
+            return "GUI thread state unavailable"
+        modes = [name for bit, name in ((0x2, "moving/resizing a window"), (0x4, "in a Windows MENU LOOP (lone Alt / F10)"),
+                                        (0x8, "in the system menu"), (0x10, "showing a popup menu")) if info.flags & bit]
+        foreground = win32gui.GetWindowText(win32gui.GetForegroundWindow())
+        return f"GUI thread: {', '.join(modes) or 'no modal loop'}; foreground window: {foreground!r}"
+    except Exception as exc:
+        return f"GUI thread state unavailable ({exc})"
+
+
+def start_tk_watchdog(root, extra_check=None):
     """Diagnostic only: proves where the app is stuck when it silently stops
     sending/receiving. The Tk main thread ticks every second; a separate
     thread that never touches Tk writes every thread's stack to crash.log if
     the ticks stop for TK_STALL_SECONDS. A long gap in the watchdog's own
     sleep means the laptop was asleep / in Modern Standby, which is not a
-    stall, so the timer is reset instead of reported."""
+    stall, so the timer is reset instead of reported.
+
+    extra_check() (also Tk-free) may return a text describing another stall,
+    e.g. a Word call that never returns; that is dumped the same way, once."""
     state = {"tick": time.monotonic()}
 
     def tick():
         state["tick"] = time.monotonic()
         root.after(1000, tick)
 
+    def write(text):
+        with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(text)
+
     def watch():
         reported_at = None
+        extra_active = False
         last_loop = time.monotonic()
         while True:
             time.sleep(WATCHDOG_POLL_SECONDS)
@@ -339,15 +389,24 @@ def start_tk_watchdog(root):
             try:
                 if silent >= TK_STALL_SECONDS and reported_at is None:
                     reported_at = state["tick"]
-                    with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
-                        f.write(
-                            f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: Tk main thread unresponsive "
-                            f"for {silent:.0f}s - stacks of all threads:\n{_format_all_thread_stacks()}\n"
-                        )
+                    write(
+                        f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: Tk main thread unresponsive "
+                        f"for {silent:.0f}s - {describe_gui_thread()} - stacks of all threads:\n"
+                        f"{_format_all_thread_stacks()}\n"
+                    )
                 elif reported_at is not None and state["tick"] != reported_at:
-                    with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
-                        f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: Tk main thread responsive again\n")
+                    write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: Tk main thread responsive again\n")
                     reported_at = None
+                reason = extra_check() if extra_check is not None else None
+                if reason and not extra_active:
+                    extra_active = True
+                    write(
+                        f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: {reason} - "
+                        f"stacks of all threads:\n{_format_all_thread_stacks()}\n"
+                    )
+                elif not reason and extra_active:
+                    extra_active = False
+                    write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] WATCHDOG: that stall has cleared\n")
             except Exception:
                 pass  # diagnostics must never take the app down
 
@@ -486,6 +545,9 @@ class LANRequestHandler(http.server.BaseHTTPRequestHandler):
         # status on this side.
         app.lan_last_request_time = time.time()
         kind = payload.get("kind", "text")
+        if kind != "heartbeat":
+            size = f" {len(payload.get('text', ''))} chars" if kind == "text" else ""
+            log_event(f"RECV {kind}{size} from {self.client_address[0]} (LAN)")
         # Reported in the response body below so the sending laptop's
         # Ctrl+Alt+P hotkey knows this laptop's REAL current pause state,
         # not just its own guess (see App.remote_typer_paused). For a
@@ -934,6 +996,22 @@ class AutoTyper:
         # (or between) the next job's text.
         self._write_lock = threading.Lock()
         self.thread = None
+        # Set while this typer is inside a Word call, so the watchdog can tell
+        # "stuck inside Word" from "paused/waiting for focus" (see _busy).
+        self.busy_since = None
+        self.busy_what = ""
+
+    @contextlib.contextmanager
+    def _busy(self, what):
+        start = time.monotonic()
+        self.busy_since, self.busy_what = start, what
+        try:
+            yield
+        finally:
+            self.busy_since = None
+            took = time.monotonic() - start
+            if took > SLOW_CALL_SECONDS:
+                log_event(f"SLOW {what} took {took:.1f}s")
 
     def start(
         self, tokens, wpm, on_status, on_progress, on_done, file_path, font_name, font_size, needs_separator,
@@ -995,6 +1073,7 @@ class AutoTyper:
                 )
             )
         finally:
+            log_event(f"JOB end completed={completed} replaced_by_newer={self.stop_flag is not stop}")
             self._set_board_status(stop, board, "done" if completed else "stopped")
             pythoncom.CoUninitialize()
 
@@ -1014,7 +1093,8 @@ class AutoTyper:
         doc = None
         target_hwnd = None
         if use_word:
-            doc = get_word_document(file_path, should_stop=stop.is_set)
+            with self._busy("opening the Word document"):
+                doc = get_word_document(file_path, should_stop=stop.is_set)
             if doc is None:
                 if not stop.is_set():
                     on_status("Could not open the Word document.")
@@ -1031,7 +1111,8 @@ class AutoTyper:
                     if stop.is_set():
                         return
                     try:
-                        doc.Content.InsertAfter(ENTRY_SEPARATOR)
+                        with self._busy("Word write"):
+                            doc.Content.InsertAfter(ENTRY_SEPARATOR)
                     except Exception as exc:
                         on_status(f"Could not write to Word: {exc}")
                         return
@@ -1063,8 +1144,9 @@ class AutoTyper:
                         on_status("Word window closed - stopped.")
                         return False
                     try:
-                        doc.Content.InsertAfter(text)
-                        scroll_word_to_end(doc)
+                        with self._busy("Word write"):
+                            doc.Content.InsertAfter(text)
+                            scroll_word_to_end(doc)
                     except Exception as exc:
                         on_status(f"Could not write to Word: {exc}")
                         return False
@@ -1132,6 +1214,8 @@ class AutoTyper:
         focused - otherwise watching the board in a browser would leave
         Word unfocused and pause the very output being watched."""
         announced = False
+        waiting_since = None
+        foreground_title = ""
         stop = stop or self.stop_flag
         while True:
             if not self.running_event.is_set():
@@ -1150,17 +1234,24 @@ class AutoTyper:
                 return False
             try:
                 foreground = win32gui.GetForegroundWindow()
+                foreground_title = win32gui.GetWindowText(foreground)
                 has_focus = foreground == target_hwnd or (
-                    board is not None and BOARD_WINDOW_TITLE in win32gui.GetWindowText(foreground)
+                    board is not None and BOARD_WINDOW_TITLE in foreground_title
                 )
             except Exception:
                 has_focus = True  # can't tell - don't get stuck waiting forever
             if has_focus:
+                if announced:
+                    log_event(f"JOB resumed after {time.monotonic() - waiting_since:.1f}s waiting for Word focus")
                 return True
             if not announced:
                 on_status("Paused - switch back to Word to resume typing.")
                 self._set_board_status(stop, board, "paused")
                 announced = True
+                waiting_since = time.monotonic()
+                # By design typing waits whenever Word is not in front; the log
+                # says so, so this is never mistaken for a hang.
+                log_event(f"JOB waiting for Word focus (foreground window: {foreground_title!r})")
             time.sleep(0.15)
 
 
@@ -1406,6 +1497,9 @@ class App:
         self.board_stop_thread = None
         self.board_lock = threading.Lock()
         self.job_lock = threading.Lock()  # see handle_new_clipboard_text
+        self.job_waiting = {}   # thread id -> when it began waiting for job_lock (watchdog reads this)
+        self.job_holder = None  # (thread name, since) while a copy is being started
+        self._send_fail_logged = 0.0
 
         self.clipboard_watch_enabled = False
         self.last_clipboard_text = ""
@@ -2085,8 +2179,37 @@ class App:
         means they take turns (the latest wins) instead of each stopping the
         other's half-started job and ending up with two typing at the same
         time. See _handle_new_clipboard_text_locked for the details."""
-        with self.job_lock:
+        queued = time.monotonic()
+        ident = threading.get_ident()
+        if not self.job_lock.acquire(blocking=False):
+            # Another copy is still being started. Note when this one began
+            # waiting so the watchdog can report a start that never finishes
+            # (e.g. a Word call that hangs while holding the lock).
+            self.job_waiting[ident] = queued
+            log_event(f"JOB waiting for the previous start to finish ({len(text)} chars)")
+            self.job_lock.acquire()
+            self.job_waiting.pop(ident, None)
+            log_event(f"JOB lock acquired after waiting {time.monotonic() - queued:.1f}s")
+        self.job_holder = (threading.current_thread().name, time.monotonic())
+        try:
             return self._handle_new_clipboard_text_locked(text)
+        finally:
+            self.job_holder = None
+            self.job_lock.release()
+
+    def stall_reason(self):
+        """Tk-free check for the watchdog: a typing job stuck inside Word, or a
+        new copy that has waited too long for the previous one to start."""
+        now = time.monotonic()
+        busy = self.typer.busy_since
+        if busy is not None and now - busy > STALL_BUSY_SECONDS:
+            return f"typing job stuck {now - busy:.0f}s inside '{self.typer.busy_what}'"
+        waiting = list(self.job_waiting.values())
+        if waiting and now - min(waiting) > STALL_BUSY_SECONDS:
+            holder = self.job_holder
+            held = f"{holder[0]} for {now - holder[1]:.0f}s" if holder else "nobody visible"
+            return f"a new copy has waited {now - min(waiting):.0f}s for job_lock (held by {held})"
+        return None
 
     def _handle_new_clipboard_text_locked(self, text):
         """Attempts to start typing `text` into the target Word document, at
@@ -2117,10 +2240,12 @@ class App:
         needs_separator = False
         if use_word:
             if not self.ensure_word_open(file_path):
+                log_event("JOB not started: could not open Word")
                 return False
 
             doc = get_word_document(file_path)
             if doc is None:
+                log_event("JOB not started: Word document unavailable")
                 self.on_status("Could not open the Word document - will retry.")
                 return False
             try:
@@ -2141,6 +2266,7 @@ class App:
             board_needs_separator = self.board.has_text()
 
         self.root.after(0, self.set_controls_running)
+        log_event(f"JOB start {sum(1 for is_word, _ in tokens if is_word)} words, output={output}")
         self.typer.start(
             tokens,
             self.wpm_var.get(),
@@ -2314,6 +2440,9 @@ class App:
                         if payload.get("secret") != secret:
                             continue
                         kind = payload.get("kind", "text")
+                        if kind != "heartbeat":
+                            size = f" {len(payload.get('text', ''))} chars" if kind == "text" else ""
+                            log_event(f"RECV {kind}{size} (relay)")
                         if kind == "mic-toggle":
                             try:
                                 self.receive_mic_command(payload)
@@ -2589,6 +2718,7 @@ class App:
             time.sleep(CLIPBOARD_POLL_SECONDS)
             if not self.send_clipboard_remote_enabled or self.remote_config is None:
                 continue
+            started = None
             try:
                 current = self.safe_paste()
                 if not current or current == self.last_sent_clipboard_text:
@@ -2596,9 +2726,11 @@ class App:
                     continue
                 if not settler.ready(current):
                     continue  # still changing (e.g. a selection being dragged) - send only the final text
+                started = time.monotonic()
                 secret = self.remote_config["secret"]
                 payload = json.dumps({"secret": secret, "kind": "text", "text": current})
-                if self.connection_type_var.get() == "lan":
+                transport = self.connection_type_var.get()  # read once; reused for the log line below
+                if transport == "lan":
                     ip = self.lan_receiver_ip_var.get().strip()
                     if not ip:
                         self.on_status("Enter the receiving laptop's LAN IP address first.")
@@ -2628,8 +2760,16 @@ class App:
                 # clipboard_watch_loop: a transient network failure should
                 # retry on the next poll rather than being silently dropped.
                 self.last_sent_clipboard_text = current
+                log_event(f"SENT {len(current)} chars via {transport} "
+                          f"in {time.monotonic() - started:.1f}s (HTTP {resp.status_code})")
                 self.on_status("Sent to remote laptop.")
             except Exception as exc:
+                # Retried every poll, so log the first failure and then at most
+                # one line per 30 s instead of several per second.
+                if time.monotonic() - self._send_fail_logged > 30:
+                    self._send_fail_logged = time.monotonic()
+                    took = f" after {time.monotonic() - started:.1f}s" if started else ""
+                    log_event(f"SEND FAILED{took} ({type(exc).__name__}): {exc}")
                 self.on_status(f"Could not reach remote relay: {exc} - will retry.")
 
     def ensure_word_open(self, file_path):
@@ -2723,7 +2863,7 @@ def main():
     )
     app = App(root)
     instance.watch_for_replacement(lambda: root.after(0, app.exit_app))
-    start_tk_watchdog(root)
+    start_tk_watchdog(root, app.stall_reason)
     root.mainloop()
     instance.release()
     # Leave completely: a request thread still serving a client must not
